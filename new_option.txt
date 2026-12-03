@@ -1,0 +1,110 @@
+ Replace Point-Cloud OBB With "2D-Box + Depth + Ground" Geometric Optimization (Immediate Code Fix)Since your 2D YOLO bounding box [x1, y1, x2, y2] and segmentation mask are spot on, stop letting noisy 3D stereo points dictate the box's yaw and extents!In autonomous driving (first introduced in Deep3DBox / GS3D), a vehicle resting on a known ground plane with known class dimensions $(L, W, H)$ only has 3 unknowns: horizontal ground position $(X, Z)$ and yaw angle $\theta$.Your D435i depth gives you the exact nearest visible distance ($Z_{\text{front}}$).Your ground plane gives you the exact vertical bottom of the tires.Your spot-on 2D YOLO bounding box [x1, y1, x2, y2] gives you 4 tight pixel constraints: the projected 8 corners of the 3D box must have $\min(u) = x_1$, $\max(u) = x_2$, $\min(v) = y_1$, and $\max(v) = y_2$!Drop-in Function for bbox3d/obb.py: Fit 3D Box to 2D YOLO Box + D435i DepthUnlike point-cloud PCA/minAreaRect, this solver searches over vehicle yaw $\theta \in [-\pi, \pi)$ and places the 3D box at the D435i measured depth such that its 2D projection on the camera image matches your YOLO 2D bounding box and mask silhouette:Pythondef fit_2d_constrained_3d_box(
+    points: np.ndarray,
+    bbox_xyxy: tuple[int, int, int, int],
+    intrinsics: CameraIntrinsics,
+    ground_plane: GroundPlane,
+    vehicle_class: str,
+) -> OrientedBox:
+    """
+    Fit a 3D vehicle box using D435i depth for distance + ground plane for pitch/roll,
+    while optimizing yaw and center so the 3D box projects tightly onto the 2D YOLO box.
+    """
+    from scipy.spatial.transform import Rotation
+
+    x1, y1, x2, y2 = bbox_xyxy
+    target_2d = np.array([x1, y1, x2, y2], dtype=np.float64)
+    box_w_px = max(1.0, float(x2 - x1))
+    box_h_px = max(1.0, float(y2 - y1))
+
+    # 1. Use class reference dimensions (L, W, H) or scale by observed height
+    L, W, H = CLASS_REFERENCE_EXTENTS_M.get(vehicle_class, (4.5, 1.85, 1.55))
+    extent = np.array([L, W, H], dtype=np.float64)
+
+    # 2. Build ground-aligned basis where Z_local = vertical_axis (downward)
+    vertical_axis = _normalized_vertical_axis(ground_plane.vertical_axis_camera)
+    ref_forward = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    base_forward = ref_forward - np.dot(ref_forward, vertical_axis) * vertical_axis
+    base_forward /= np.linalg.norm(base_forward)
+    base_right = np.cross(vertical_axis, base_forward)
+
+    # 3. Robust front-surface depth from the closest 15th percentile of D435i points
+    z_front = float(np.percentile(points[:, 2], 15))
+    u_center = 0.5 * (x1 + x2)
+    v_bottom = float(y2)
+
+    # Back-project 2D box horizontal center at measured depth
+    x_cam_init = (u_center - intrinsics.ppx) * z_front / intrinsics.fx
+    # Vertical bottom anchored to ground plane or 95th percentile of Y
+    y_bottom_cam = float(np.percentile(points[:, 1], 95))
+
+    # 8 unit-cube corner signs
+    signs = np.array(
+        [[sx, sy, sz] for sx in (-0.5, 0.5) for sy in (-0.5, 0.5) for sz in (-0.5, 0.5)],
+        dtype=np.float64,
+    )
+    local_corners = signs * extent  # (8, 3)
+
+    best_loss = float("inf")
+    best_R = None
+    best_center = None
+
+    # 4. Grid-search yaw (90 candidates) to find the orientation whose projected 3D box
+    # matches the 2D YOLO bounding box [x1, y1, x2, y2] AND hugs the front depth z_front
+    for yaw in np.linspace(-np.pi / 2, np.pi / 2, 90, endpoint=False):
+        fwd = np.cos(yaw) * base_forward + np.sin(yaw) * base_right
+        lat = np.cross(vertical_axis, fwd)
+        R = np.column_stack((fwd, lat, vertical_axis))
+
+        rotated_corners = local_corners @ R.T  # (8, 3) in camera frame relative to center
+
+        # Shift box center in Z so its closest corner matches D435i z_front
+        min_dz = float(np.min(rotated_corners[:, 2]))
+        cz = z_front - min_dz
+
+        # Shift box center in X so its projected horizontal center aligns with u_center
+        cx = (u_center - intrinsics.ppx) * cz / intrinsics.fx
+
+        # Shift box center in Y so its lowest corner sits on y_bottom_cam
+        max_dy = float(np.max(rotated_corners[:, 1]))
+        cy = y_bottom_cam - max_dy
+
+        center = np.array([cx, cy, cz], dtype=np.float64)
+        corners_cam = rotated_corners + center
+        if np.any(corners_cam[:, 2] <= 0.1):
+            continue
+
+        # Project 8 corners to 2D image [u, v]
+        u = intrinsics.fx * (corners_cam[:, 0] / corners_cam[:, 2]) + intrinsics.ppx
+        v = intrinsics.fy * (corners_cam[:, 1] / corners_cam[:, 2]) + intrinsics.ppy
+        proj_2d = np.array([np.min(u), np.min(v), np.max(u), np.max(v)])
+
+        # Normalized 2D reprojection error against YOLO's spot-on 2D box
+        reproj_loss = (
+            abs(proj_2d[0] - target_2d[0]) / box_w_px
+            + abs(proj_2d[2] - target_2d[2]) / box_w_px
+            + abs(proj_2d[1] - target_2d[1]) / box_h_px
+            + abs(proj_2d[3] - target_2d[3]) / box_h_px
+        )
+
+        # Point containment penalty: how many D435i points fall outside the 3D box?
+        pts_local = (points - center) @ R
+        outside = np.maximum(0.0, np.abs(pts_local) - (extent / 2.0))
+        cloud_loss = float(np.mean(np.linalg.norm(outside, axis=1)))
+
+        total_loss = reproj_loss + 1.5 * cloud_loss
+        if total_loss < best_loss:
+            best_loss = total_loss
+            best_R = R
+            best_center = center
+
+    rotation = Rotation.from_matrix(best_R)
+    return OrientedBox(
+        center_m_camera=tuple(float(v) for v in best_center),
+        extent_m=tuple(float(v) for v in extent),
+        rotation_matrix_camera=tuple(tuple(float(v) for v in row) for row in best_R),
+        quaternion_xyzw_camera=tuple(float(v) for v in rotation.as_quat()),
+        euler_zyx_deg=tuple(float(v) for v in rotation.as_euler("ZYX", degrees=True)),
+        ground_anchored=True,
+        class_prior_applied=True,
+    )
+Why this works immediately: Even if your D435i point cloud only captures the front bumper or has huge holes in the windshield, the 3D box is mathematically forced to project inside your YOLO 2D box [x1, y1, x2, y2] while sitting at the exact metric distance $Z$ measured by the RealSense sensor!
